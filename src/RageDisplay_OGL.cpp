@@ -704,6 +704,75 @@ static void CheckReversePackedPixels() {
   }
 }
 
+/* OpenGL keeps most render state until it is changed, but the actors set all of
+ * theirs on every draw, so the great majority of these calls hand the driver a
+ * value it already holds. Caching what was last set and dropping the repeats
+ * takes roughly ten calls per draw out of the frame.
+ *
+ * Only state OpenGL keeps globally or per texture unit belongs here. Filtering
+ * and wrapping are deliberately absent: those are properties of the texture
+ * object, so a cache of them would skip a call that a newly bound texture
+ * still needs. */
+namespace {
+
+struct RenderStateCache {
+  BlendMode blend_mode;
+  uintptr_t texture[NUM_TextureUnit];
+  TextureMode texture_mode[NUM_TextureUnit];
+  bool z_write;
+  ZTestMode z_test_mode;
+  float z_bias;
+  CullMode cull_mode;
+  EffectMode effect_mode;
+  bool alpha_test;
+  bool lighting;
+};
+
+RenderStateCache g_StateCache;
+
+/* Off restores the old behaviour, where every setter reached the driver even
+ * when it was handing over a value the driver already had. Kept so the two can
+ * be compared on the same build. */
+Preference<bool> g_bCacheRenderStates("CacheRenderStates", true);
+
+// Set to values no caller can pass, so the first set of each is a miss.
+void InvalidateStateCache() {
+  g_StateCache.blend_mode = BlendMode_Invalid;
+  for (int i = 0; i < NUM_TextureUnit; ++i) {
+    g_StateCache.texture[i] = uintptr_t(-1);
+    g_StateCache.texture_mode[i] = TextureMode_Invalid;
+  }
+  g_StateCache.z_write = false;
+  g_StateCache.z_test_mode = ZTestMode_Invalid;
+  g_StateCache.z_bias = -1.f;
+  g_StateCache.cull_mode = CullMode_Invalid;
+  g_StateCache.effect_mode = EffectMode_Invalid;
+  g_StateCache.alpha_test = false;
+  g_StateCache.lighting = false;
+}
+
+// Anything that binds a texture outside SetTexture leaves the cache stale.
+void InvalidateTextureBindings() {
+  for (int i = 0; i < NUM_TextureUnit; ++i) {
+    g_StateCache.texture[i] = uintptr_t(-1);
+  }
+}
+
+void InvalidateBlendMode() { g_StateCache.blend_mode = BlendMode_Invalid; }
+
+// Returns true when the driver already holds this value and the call can be
+// dropped.
+template <typename T>
+bool StateUnchanged(T& cached, const T& value) {
+  if (cached == value) {
+    return g_bCacheRenderStates.Get();
+  }
+  cached = value;
+  return false;
+}
+
+}  // namespace
+
 /* How the frame waits for the GPU.
  *   0 (finish): block right after the present until the GPU has drained. The
  *     engine state behind the next frame stays closest to what is on screen,
@@ -769,6 +838,7 @@ void SetupExtensions() {
   }
 
   DropFrameFence();
+  InvalidateStateCache();
 
   CheckPalettedTextures();
   CheckReversePackedPixels();
@@ -1024,6 +1094,7 @@ RageSurface* RageDisplay_Legacy::GetTexture(uintptr_t texture) {
 
   FlushGLErrors();
 
+  InvalidateTextureBindings();
   glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture));
   GLint height, width, alpha_bits;
   glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
@@ -1755,6 +1826,9 @@ void RageDisplay_Legacy::SetTexture(TextureUnit tu, uintptr_t texture) {
   if (!SetTextureUnit(tu)) {
     return;
   }
+  if (StateUnchanged(g_StateCache.texture[tu], texture)) {
+    return;
+  }
 
   if (texture) {
     glEnable(GL_TEXTURE_2D);
@@ -1766,6 +1840,9 @@ void RageDisplay_Legacy::SetTexture(TextureUnit tu, uintptr_t texture) {
 
 void RageDisplay_Legacy::SetTextureMode(TextureUnit tu, TextureMode tm) {
   if (!SetTextureUnit(tu)) {
+    return;
+  }
+  if (StateUnchanged(g_StateCache.texture_mode[tu], tm)) {
     return;
   }
 
@@ -1782,6 +1859,7 @@ void RageDisplay_Legacy::SetTextureMode(TextureUnit tu, TextureMode tm) {
         /* This is changing blend state, instead of texture state, which
          * isn't great, but it's better than doing nothing. */
         glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        InvalidateBlendMode();
         return;
       }
 
@@ -1833,6 +1911,9 @@ void RageDisplay_Legacy::SetTextureFiltering(TextureUnit tu, bool b) {
 }
 
 void RageDisplay_Legacy::SetEffectMode(EffectMode effect) {
+  if (StateUnchanged(g_StateCache.effect_mode, effect)) {
+    return;
+  }
   if (!GLEW_ARB_fragment_program || !GLEW_ARB_shading_language_100 ||
       !GLEW_ARB_shader_objects) {
     return;
@@ -1922,6 +2003,9 @@ bool RageDisplay_Legacy::IsEffectModeSupported(EffectMode effect) {
 }
 
 void RageDisplay_Legacy::SetBlendMode(BlendMode mode) {
+  if (StateUnchanged(g_StateCache.blend_mode, mode)) {
+    return;
+  }
   glEnable(GL_BLEND);
 
   if (glBlendEquation != nullptr) {
@@ -2016,9 +2100,17 @@ void RageDisplay_Legacy::ClearZBuffer() {
   SetZWrite(write);
 }
 
-void RageDisplay_Legacy::SetZWrite(bool b) { glDepthMask(b); }
+void RageDisplay_Legacy::SetZWrite(bool b) {
+  if (StateUnchanged(g_StateCache.z_write, b)) {
+    return;
+  }
+  glDepthMask(b);
+}
 
 void RageDisplay_Legacy::SetZBias(float f) {
+  if (StateUnchanged(g_StateCache.z_bias, f)) {
+    return;
+  }
   float near_val = SCALE(f, 0.0f, 1.0f, 0.05f, 0.0f);
   float far_val = SCALE(f, 0.0f, 1.0f, 1.0f, 0.95f);
 
@@ -2026,6 +2118,9 @@ void RageDisplay_Legacy::SetZBias(float f) {
 }
 
 void RageDisplay_Legacy::SetZTestMode(ZTestMode mode) {
+  if (StateUnchanged(g_StateCache.z_test_mode, mode)) {
+    return;
+  }
   glEnable(GL_DEPTH_TEST);
   switch (mode) {
     case ZTEST_OFF:
@@ -2080,6 +2175,9 @@ void RageDisplay_Legacy::SetMaterial(
 }
 
 void RageDisplay_Legacy::SetLighting(bool b) {
+  if (StateUnchanged(g_StateCache.lighting, b)) {
+    return;
+  }
   if (b) {
     glEnable(GL_LIGHTING);
   } else {
@@ -2110,6 +2208,9 @@ void RageDisplay_Legacy::SetLightDirectional(
 }
 
 void RageDisplay_Legacy::SetCullMode(CullMode mode) {
+  if (StateUnchanged(g_StateCache.cull_mode, mode)) {
+    return;
+  }
   if (mode != CULL_NONE) {
     glEnable(GL_CULL_FACE);
   }
@@ -2146,6 +2247,7 @@ void RageDisplay_Legacy::DeleteTexture(uintptr_t texture) {
   }
 
   DebugFlushGLErrors();
+  InvalidateTextureBindings();
   glDeleteTextures(1, reinterpret_cast<GLuint*>(&texture));
   DebugAssertNoGLError();
 }
@@ -2244,6 +2346,7 @@ uintptr_t RageDisplay_Legacy::CreateTexture(
 
   // allocate OpenGL texture resource
   uintptr_t tex_handle;
+  InvalidateTextureBindings();
   glGenTextures(1, reinterpret_cast<GLuint*>(&tex_handle));
   ASSERT(tex_handle != 0);
 
@@ -2408,6 +2511,7 @@ RageTextureLock* RageDisplay_Legacy::CreateTextureLock() {
 void RageDisplay_Legacy::UpdateTexture(
     uintptr_t tex_handle, RageSurface* img, int x_offset, int y_offset,
     int width, int height) {
+  InvalidateTextureBindings();
   glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(tex_handle));
 
   bool free_img;
@@ -2491,6 +2595,7 @@ void RenderTarget_FramebufferObject::Create(
   DebugFlushGLErrors();
 
   // Allocate OpenGL texture resource
+  InvalidateTextureBindings();
   glGenTextures(1, reinterpret_cast<GLuint*>(&tex_handle_));
   ASSERT(tex_handle_ != 0);
 
@@ -2708,6 +2813,9 @@ void RageDisplay_Legacy::SetLineWidth(float width) { glLineWidth(width); }
  * SetDefault call These kinds of functions is wasteful. -Colby
  */
 void RageDisplay_Legacy::SetAlphaTest(bool b) {
+  if (StateUnchanged(g_StateCache.alpha_test, b)) {
+    return;
+  }
   // Previously this was 0.01, rather than 0x01.
   glAlphaFunc(GL_GREATER, 0.00390625 /* 1/256 */);
   if (b) {
